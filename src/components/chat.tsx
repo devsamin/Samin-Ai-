@@ -1,0 +1,213 @@
+"use client";
+
+import { AlertCircle, RotateCcw, SquarePen } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import ChatInput from "./chat-input";
+import Message, { BotAvatar, type ChatMessage } from "./message";
+
+function newId() {
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function toErrorMessage(err: unknown) {
+  // fetch / stream read failures surface as TypeErrors with browser-specific text.
+  if (err instanceof TypeError) return "Connection lost. Check your network and try again.";
+  if (err instanceof Error && err.message) return err.message;
+  return "Something went wrong. Please try again.";
+}
+
+export default function Chat() {
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [input, setInput] = useState("");
+  const [isLoading, setIsLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const abortRef = useRef<AbortController | null>(null);
+  const scrollRef = useRef<HTMLElement>(null);
+  const stickToBottom = useRef(true);
+
+  const isEmpty = messages.length === 0;
+  const streamingId = isLoading ? messages.at(-1)?.id : undefined;
+
+  // Keep the newest content in view while the user is at (or near) the bottom.
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el && stickToBottom.current) el.scrollTop = el.scrollHeight;
+  }, [messages, error]);
+
+  // Cancel any in-flight request if the page goes away.
+  useEffect(() => () => abortRef.current?.abort(), []);
+
+  async function generate(history: ChatMessage[]) {
+    const assistantId = newId();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    stickToBottom.current = true;
+
+    setMessages([...history, { id: assistantId, role: "assistant", content: "" }]);
+    setIsLoading(true);
+    setError(null);
+
+    let received = "";
+    try {
+      const res = await fetch("/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          messages: history.map(({ role, content }) => ({ role, content })),
+        }),
+        signal: controller.signal,
+      });
+
+      if (!res.ok || !res.body) {
+        const data = (await res.json().catch(() => null)) as { error?: string } | null;
+        throw new Error(data?.error ?? `Request failed (${res.status}). Please try again.`);
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        received += decoder.decode(value, { stream: true });
+        const snapshot = received;
+        setMessages((prev) =>
+          prev.map((m) => (m.id === assistantId ? { ...m, content: snapshot } : m)),
+        );
+      }
+
+      if (!received.trim()) {
+        throw new Error("Gemini returned an empty response. Please try again.");
+      }
+    } catch (err) {
+      if (!controller.signal.aborted) setError(toErrorMessage(err));
+    } finally {
+      // Drop the placeholder if nothing arrived (error or stopped before the first token).
+      if (!received.trim()) {
+        setMessages((prev) => prev.filter((m) => m.id !== assistantId));
+      }
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        setIsLoading(false);
+      }
+    }
+  }
+
+  function handleSend() {
+    const text = input.trim();
+    if (!text || isLoading) return;
+    setInput("");
+    generate([...messages, { id: newId(), role: "user", content: text }]);
+  }
+
+  function handleRetry() {
+    const lastUser = messages.findLastIndex((m) => m.role === "user");
+    if (lastUser === -1 || isLoading) return;
+    generate(messages.slice(0, lastUser + 1));
+  }
+
+  function handleStop() {
+    abortRef.current?.abort();
+  }
+
+  function handleNewChat() {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setMessages([]);
+    setInput("");
+    setError(null);
+    setIsLoading(false);
+  }
+
+  function handleScroll() {
+    const el = scrollRef.current;
+    if (!el) return;
+    stickToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+  }
+
+  const inputProps = {
+    value: input,
+    onChange: setInput,
+    onSubmit: handleSend,
+    onStop: handleStop,
+    isLoading,
+  };
+
+  return (
+    <div className="relative flex h-dvh flex-col overflow-hidden">
+      {/* Ambient glow */}
+      <div aria-hidden className="pointer-events-none absolute inset-x-0 top-0 h-[520px] overflow-hidden">
+        <div className="animate-glow absolute top-[-300px] left-1/2 h-[560px] w-[900px] max-w-[160vw] -translate-x-1/2 rounded-full bg-[radial-gradient(closest-side,rgba(124,58,237,0.22),rgba(56,189,248,0.07),transparent)] blur-2xl" />
+      </div>
+
+      <header className="relative z-10 flex h-14 shrink-0 items-center justify-between px-4 sm:px-6">
+        <div className="flex items-center gap-2.5">
+          <BotAvatar />
+          <span className="text-[15px] font-medium tracking-tight text-zinc-200">Samin Bot</span>
+        </div>
+        <button
+          type="button"
+          onClick={handleNewChat}
+          disabled={isEmpty}
+          aria-label="New chat"
+          title="New chat"
+          className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/[0.03] px-3.5 py-2 text-sm text-zinc-300 transition-all duration-200 hover:border-white/20 hover:bg-white/[0.07] hover:text-white disabled:pointer-events-none disabled:opacity-0"
+        >
+          <SquarePen className="size-4" strokeWidth={1.75} />
+          <span className="hidden sm:inline">New chat</span>
+        </button>
+      </header>
+
+      {isEmpty ? (
+        <main className="relative z-10 flex flex-1 flex-col items-center justify-center px-4 pb-[14vh]">
+          <div className="animate-fade-up w-full max-w-2xl">
+            <h1 className="bg-gradient-to-r from-sky-300 via-violet-300 to-fuchsia-300 bg-clip-text text-center text-4xl font-semibold tracking-tight text-transparent sm:text-5xl">
+              Hello, Samin
+            </h1>
+            <p className="mt-3 text-center text-base text-zinc-400 sm:text-lg">
+              How can I help you today?
+            </p>
+            <div className="mt-10">
+              <ChatInput {...inputProps} />
+            </div>
+          </div>
+        </main>
+      ) : (
+        <>
+          <main ref={scrollRef} onScroll={handleScroll} className="relative z-10 flex-1 overflow-y-auto">
+            <div className="mx-auto flex w-full max-w-3xl flex-col gap-8 px-4 pt-6 pb-10 sm:px-6">
+              {messages.map((message) => (
+                <Message key={message.id} message={message} isStreaming={message.id === streamingId} />
+              ))}
+
+              {error && (
+                <div className="animate-fade-up flex items-start gap-3 rounded-2xl border border-red-500/20 bg-red-500/[0.07] px-4 py-3 text-sm text-red-200 sm:ml-12">
+                  <AlertCircle className="mt-0.5 size-4 shrink-0 text-red-400" />
+                  <p className="flex-1 leading-relaxed">{error}</p>
+                  <button
+                    type="button"
+                    onClick={handleRetry}
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium text-red-100 transition-colors hover:bg-red-500/15"
+                  >
+                    <RotateCcw className="size-3.5" />
+                    Retry
+                  </button>
+                </div>
+              )}
+            </div>
+          </main>
+
+          <div className="relative z-10 shrink-0 px-4 pb-3 sm:px-6">
+            <div aria-hidden className="pointer-events-none absolute inset-x-0 -top-10 h-10 bg-gradient-to-t from-background to-transparent" />
+            <div className="mx-auto max-w-3xl">
+              <ChatInput {...inputProps} />
+              <p className="mt-2.5 text-center text-xs text-zinc-600">
+                AI can make mistakes. Check important information.
+              </p>
+            </div>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
