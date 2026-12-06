@@ -143,7 +143,7 @@ export default function Chat() {
       <header className="relative z-10 flex h-14 shrink-0 items-center justify-between px-4 sm:px-6">
         <div className="flex items-center gap-2.5">
           <BotAvatar />
-          <span className="text-[15px] font-medium tracking-tight text-zinc-200">Samin Bot</span>
+          <span className="text-[15px] font-medium tracking-tight text-zinc-200">Samin Assistant</span>
         </div>
         <button
           type="button"
@@ -162,7 +162,7 @@ export default function Chat() {
         <main className="relative z-10 flex flex-1 flex-col items-center justify-center px-4 pb-[14vh]">
           <div className="animate-fade-up w-full max-w-2xl">
             <h1 className="bg-gradient-to-r from-sky-300 via-violet-300 to-fuchsia-300 bg-clip-text text-center text-4xl font-semibold tracking-tight text-transparent sm:text-5xl">
-              Hello, Samin
+              Hello, I&rsquo;m Samin Assistant
             </h1>
             <p className="mt-3 text-center text-base text-zinc-400 sm:text-lg">
               How can I help you today?
