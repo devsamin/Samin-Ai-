@@ -13,12 +13,17 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Samin Bot",
-  description: "Samin's personal AI chatbot, powered by Google Gemini.",
+  title: "Samin Assistant",
+  description: "Samin Assistant, a personal AI chatbot powered by Google Gemini.",
 };
 
 export const viewport: Viewport = {
   themeColor: "#09090b",
+  width: "device-width",
+  initialScale: 1,
+  viewportFit: "cover",
+  // Shrink the layout when the mobile keyboard opens so the input stays visible.
+  interactiveWidget: "resizes-content",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {

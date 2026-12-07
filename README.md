@@ -1,4 +1,4 @@
-# Samin Bot
+# Samin Assistant
 
 A minimal, dark-themed personal AI chatbot built with Next.js (App Router), TypeScript, Tailwind CSS, Lucide icons and the Google Gemini API (`@google/genai`).
 

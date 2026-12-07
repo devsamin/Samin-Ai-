@@ -45,7 +45,7 @@ export default function ChatInput({ value, onChange, onSubmit, onStop, isLoading
   return (
     <form
       onSubmit={handleSubmit}
-      className="relative flex items-end gap-2 rounded-[26px] border border-white/10 bg-zinc-900/80 p-2 pl-5 shadow-2xl shadow-black/40 backdrop-blur-xl transition-[border-color,box-shadow] duration-300 focus-within:border-white/20 focus-within:shadow-violet-950/30"
+      className="relative flex items-end gap-2 rounded-[26px] border border-white/10 bg-zinc-900/80 p-2 pl-4 sm:pl-5 shadow-2xl shadow-black/40 backdrop-blur-xl transition-[border-color,box-shadow] duration-300 focus-within:border-white/20 focus-within:shadow-violet-950/30"
     >
       <textarea
         ref={textareaRef}
@@ -55,7 +55,7 @@ export default function ChatInput({ value, onChange, onSubmit, onStop, isLoading
         placeholder="Ask anything, Samin…"
         rows={1}
         aria-label="Message"
-        className="max-h-[200px] flex-1 resize-none bg-transparent py-2.5 text-[15px] leading-6 text-zinc-100 outline-none placeholder:text-zinc-500"
+        className="max-h-[200px] flex-1 resize-none bg-transparent py-2.5 text-base leading-6 sm:text-[15px] text-zinc-100 outline-none placeholder:text-zinc-500"
       />
       {isLoading ? (
         <button
