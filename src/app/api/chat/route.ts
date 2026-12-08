@@ -1,6 +1,7 @@
 import { AIMessage, AIMessageChunk, HumanMessage, ToolMessage, type BaseMessage } from "@langchain/core/messages";
-import { createChatAgent, SEARCH_TOOL_NAME } from "@/lib/agent";
-import type { ChatStreamEvent, Source } from "@/lib/chat-events";
+import { createChatAgent } from "@/lib/agent";
+import type { ChatStreamEvent } from "@/lib/chat-events";
+import { FORGET_MEMORY_TOOL, SAVE_MEMORY_TOOL, SEARCH_TOOL, sourcesFrom, toHistory } from "@/lib/history";
 
 // Models are tried in order. If one is overloaded, unavailable or too slow to
 // start answering, the next one is used. Override in .env.local if you like.
@@ -15,13 +16,12 @@ const MODELS = [
 const FIRST_OUTPUT_TIMEOUT_MS = 20_000;
 // HTTP statuses that mean "try the next model" rather than "fail now".
 const FALLBACK_STATUSES = new Set([404, 408, 429, 500, 502, 503, 504]);
-// Safety net against endless search → answer → search loops.
-const RECURSION_LIMIT = 12;
+// Safety net against endless tool → answer → tool loops.
+const RECURSION_LIMIT = 16;
 
-const MAX_MESSAGES = 100;
 const MAX_CHARS_PER_MESSAGE = 32_000;
+const ID_PATTERN = /^[A-Za-z0-9_-]{8,64}$/;
 
-type ChatMessage = { role: "user" | "assistant"; content: string };
 type AgentChunk = [string, unknown];
 
 class FirstOutputTimeoutError extends Error {}
@@ -30,13 +30,9 @@ function jsonError(message: string, status: number) {
   return Response.json({ error: message }, { status });
 }
 
-function isChatMessage(value: unknown): value is ChatMessage {
-  if (typeof value !== "object" || value === null) return false;
-  const m = value as Record<string, unknown>;
-  return (
-    (m.role === "user" || m.role === "assistant") &&
-    typeof m.content === "string"
-  );
+/** Threads are namespaced by user so one browser can't read another's chats. */
+function threadConfig(userId: string, threadId: string) {
+  return { configurable: { thread_id: `${userId}:${threadId}` } };
 }
 
 /** HTTP status of a LangChain / Google request error, if any. */
@@ -72,23 +68,9 @@ function describeError(error: unknown): { status: number; message: string } {
     return { status: 503, message: "Gemini is temporarily unavailable. Please try again." };
   }
   if (/recursion limit/i.test(raw)) {
-    return { status: 500, message: "The assistant got stuck searching. Please try rephrasing your question." };
+    return { status: 500, message: "The assistant got stuck using its tools. Please try rephrasing your question." };
   }
   return { status: 502, message: "Something went wrong while talking to Gemini. Please try again." };
-}
-
-/** Pulls the result list out of a Tavily tool response. */
-function sourcesFrom(message: ToolMessage): Source[] {
-  try {
-    const data = JSON.parse(typeof message.content === "string" ? message.content : message.text);
-    const results: unknown[] = Array.isArray(data?.results) ? data.results : [];
-    return results
-      .map((r) => r as { title?: unknown; url?: unknown })
-      .filter((r) => typeof r.url === "string" && /^https?:\/\//.test(r.url))
-      .map((r) => ({ title: String(r.title || r.url), url: String(r.url) }));
-  } catch {
-    return [];
-  }
 }
 
 /** Converts LangGraph stream output into the small set of events the UI understands. */
@@ -104,17 +86,17 @@ function* toEvents([mode, chunk]: AgentChunk): Generator<ChatStreamEvent> {
   }
 
   if (mode === "updates") {
-    // Node updates: { nodeName: { messages: [...] } }. Used for search status and sources.
+    // Node updates: { nodeName: { messages: [...] } }. Used for tool status and sources.
     for (const [node, update] of Object.entries(chunk as Record<string, { messages?: BaseMessage[] }>)) {
       for (const message of update?.messages ?? []) {
         if (node === "agent" && AIMessage.isInstance(message)) {
           for (const call of message.tool_calls ?? []) {
-            if (call.name === SEARCH_TOOL_NAME) {
-              yield { type: "search", query: String(call.args?.query ?? "") };
-            }
+            if (call.name === SEARCH_TOOL) yield { type: "search", query: String(call.args?.query ?? "") };
+            if (call.name === SAVE_MEMORY_TOOL) yield { type: "memory", action: "saved", text: String(call.args?.memory ?? "") };
+            if (call.name === FORGET_MEMORY_TOOL) yield { type: "memory", action: "forgotten" };
           }
         }
-        if (node === "tools" && ToolMessage.isInstance(message) && message.name === SEARCH_TOOL_NAME) {
+        if (node === "tools" && ToolMessage.isInstance(message) && message.name === SEARCH_TOOL) {
           const sources = sourcesFrom(message);
           if (sources.length) yield { type: "sources", sources };
         }
@@ -129,8 +111,10 @@ type OpenedRun = {
   rest: AsyncIterator<AgentChunk>;
 };
 
+type RunInput = { userId: string; threadId: string; message: string };
+
 /** Starts the agent with the first model that produces output in time. */
-async function openRun(history: BaseMessage[], requestSignal: AbortSignal): Promise<OpenedRun> {
+async function openRun({ userId, threadId, message }: RunInput, requestSignal: AbortSignal): Promise<OpenedRun> {
   const apiKey = process.env.GEMINI_API_KEY!;
   const tavilyApiKey = process.env.TAVILY_API_KEY;
   let lastError: unknown;
@@ -140,10 +124,12 @@ async function openRun(history: BaseMessage[], requestSignal: AbortSignal): Prom
     const timer = setTimeout(() => timeout.abort(), FIRST_OUTPUT_TIMEOUT_MS);
 
     try {
-      const agent = createChatAgent({ model, apiKey, tavilyApiKey });
+      const agent = createChatAgent({ model, apiKey, userId, tavilyApiKey });
+      // Only the new message is sent: the checkpointer already holds the rest of the thread.
       const stream = await agent.stream(
-        { messages: history },
+        { messages: [new HumanMessage(message)] },
         {
+          ...threadConfig(userId, threadId),
           streamMode: ["messages", "updates"],
           signal: AbortSignal.any([requestSignal, timeout.signal]),
           recursionLimit: RECURSION_LIMIT,
@@ -173,6 +159,27 @@ async function openRun(history: BaseMessage[], requestSignal: AbortSignal): Prom
   throw lastError;
 }
 
+/** GET /api/chat?userId=…&threadId=… → the saved messages of a chat thread. */
+export async function GET(request: Request) {
+  const params = new URL(request.url).searchParams;
+  const userId = params.get("userId") ?? "";
+  const threadId = params.get("threadId") ?? "";
+  if (!ID_PATTERN.test(userId) || !ID_PATTERN.test(threadId)) {
+    return jsonError("Invalid user or thread id.", 400);
+  }
+
+  try {
+    const agent = createChatAgent({ model: MODELS[0], apiKey: process.env.GEMINI_API_KEY ?? "", userId });
+    const state = await agent.getState(threadConfig(userId, threadId));
+    const messages: BaseMessage[] = state.values?.messages ?? [];
+    return Response.json({ messages: toHistory(messages) });
+  } catch (error) {
+    console.error("[api/chat] Failed to load thread:", error);
+    return jsonError("Could not load this chat.", 500);
+  }
+}
+
+/** POST /api/chat { userId, threadId, message } → streamed NDJSON events. */
 export async function POST(request: Request) {
   if (!process.env.GEMINI_API_KEY) {
     return jsonError("Server is missing GEMINI_API_KEY. Add it to .env.local and restart.", 500);
@@ -185,38 +192,28 @@ export async function POST(request: Request) {
     return jsonError("Request body must be valid JSON.", 400);
   }
 
-  const messages = (body as { messages?: unknown })?.messages;
-  if (
-    !Array.isArray(messages) ||
-    messages.length === 0 ||
-    messages.length > MAX_MESSAGES ||
-    !messages.every(isChatMessage)
-  ) {
-    return jsonError("Invalid conversation format.", 400);
+  const { userId, threadId, message } = (body ?? {}) as Record<string, unknown>;
+  if (typeof userId !== "string" || !ID_PATTERN.test(userId) || typeof threadId !== "string" || !ID_PATTERN.test(threadId)) {
+    return jsonError("Invalid user or thread id.", 400);
   }
-  if (messages.at(-1)?.role !== "user" || !messages.at(-1)?.content.trim()) {
-    return jsonError("The last message must be a non-empty user message.", 400);
+  if (typeof message !== "string" || !message.trim()) {
+    return jsonError("Message must be a non-empty string.", 400);
   }
-  if (messages.some((m) => m.content.length > MAX_CHARS_PER_MESSAGE)) {
-    return jsonError("A message is too long.", 413);
+  if (message.length > MAX_CHARS_PER_MESSAGE) {
+    return jsonError("Your message is too long.", 413);
   }
-
-  // Empty turns are dropped (e.g. a reply that was stopped before any text arrived).
-  const history: BaseMessage[] = messages
-    .filter((m) => m.content.trim())
-    .map((m) => (m.role === "assistant" ? new AIMessage(m.content) : new HumanMessage(m.content)));
 
   let run: OpenedRun;
   try {
-    run = await openRun(history, request.signal);
+    run = await openRun({ userId, threadId, message: message.trim() }, request.signal);
   } catch (error) {
     if (request.signal.aborted) return new Response(null, { status: 499 });
     console.error("[api/chat] Agent failed to start:", error);
-    const { status, message } = describeError(error);
-    return jsonError(message, status);
+    const { status, message: errorMessage } = describeError(error);
+    return jsonError(errorMessage, status);
   }
 
-  // Stream newline-delimited JSON events: {"type":"text"|"search"|"sources"|"error", ...}
+  // Stream newline-delimited JSON events (see ChatStreamEvent).
   const encoder = new TextEncoder();
   const send = (controller: ReadableStreamDefaultController<Uint8Array>, event: ChatStreamEvent) =>
     controller.enqueue(encoder.encode(JSON.stringify(event) + "\n"));

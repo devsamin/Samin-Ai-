@@ -1,6 +1,6 @@
 "use client";
 
-import { Globe, Sparkles } from "lucide-react";
+import { Brain, Globe, Sparkles } from "lucide-react";
 import type { Source } from "@/lib/chat-events";
 import CopyButton from "./copy-button";
 import Markdown from "./markdown";
@@ -13,6 +13,8 @@ export type ChatMessage = {
   searches?: string[];
   /** Pages returned by those searches. */
   sources?: Source[];
+  /** Long-term memory updates: the saved fact, or "" when something was forgotten. */
+  memories?: string[];
 };
 
 export function BotAvatar() {
@@ -87,6 +89,19 @@ function SourceList({ sources }: { sources: Source[] }) {
   );
 }
 
+function MemoryNote({ memories }: { memories: string[] }) {
+  const saved = memories.filter(Boolean);
+  return (
+    <div className="animate-fade-up mt-3 flex items-start gap-2 text-xs text-zinc-500" title={saved.join("\n")}>
+      <Brain className="mt-px size-3.5 shrink-0 text-violet-400/80" strokeWidth={1.75} />
+      <span className="min-w-0">
+        Memory updated
+        {saved.length > 0 && <span className="text-zinc-600"> · {saved.join(" · ")}</span>}
+      </span>
+    </div>
+  );
+}
+
 type MessageProps = {
   message: ChatMessage;
   isStreaming: boolean;
@@ -106,6 +121,7 @@ export default function Message({ message, isStreaming }: MessageProps) {
   const isThinking = isStreaming && !message.content;
   const searches = message.searches ?? [];
   const sources = message.sources ?? [];
+  const memories = message.memories ?? [];
 
   return (
     <div className="animate-fade-up group flex gap-3 sm:gap-4">
@@ -114,6 +130,7 @@ export default function Message({ message, isStreaming }: MessageProps) {
         {searches.length > 0 && <SearchStatus queries={searches} active={isThinking} />}
         {isThinking ? searches.length === 0 && <TypingDots /> : <Markdown content={message.content} />}
         {!isStreaming && sources.length > 0 && <SourceList sources={sources} />}
+        {!isStreaming && memories.length > 0 && <MemoryNote memories={memories} />}
         {!isStreaming && message.content && (
           <div className="mt-2 -ml-2 flex opacity-100 transition-opacity duration-200 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100">
             <CopyButton text={message.content} label="Copy" />

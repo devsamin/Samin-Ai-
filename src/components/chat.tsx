@@ -2,12 +2,34 @@
 
 import { AlertCircle, ArrowDown, RotateCcw, SquarePen } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { ChatStreamEvent } from "@/lib/chat-events";
+import type { ChatStreamEvent, HistoryMessage } from "@/lib/chat-events";
 import ChatInput from "./chat-input";
 import Message, { BotAvatar, type ChatMessage } from "./message";
 
 function newId() {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+const USER_ID_KEY = "samin-assistant:user-id";
+const THREAD_ID_KEY = "samin-assistant:thread-id";
+
+/** A random id that also works on plain-http LAN addresses (where crypto.randomUUID is unavailable). */
+function randomId() {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** Reads an id from localStorage, creating it if missing. */
+function storedId(key: string, { fresh = false } = {}) {
+  try {
+    const existing = localStorage.getItem(key);
+    if (!fresh && existing && /^[A-Za-z0-9_-]{8,64}$/.test(existing)) return existing;
+    const id = randomId();
+    localStorage.setItem(key, id);
+    return id;
+  } catch {
+    return randomId(); // storage blocked (e.g. some private modes): memory lasts for this page only
+  }
 }
 
 function toErrorMessage(err: unknown) {
@@ -22,6 +44,11 @@ export default function Chat() {
   const [input, setInput] = useState("");
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // True until the saved chat (if any) has been loaded from the server.
+  const [restoring, setRestoring] = useState(true);
+  // Who is chatting (for long-term memory) and which chat thread (for short-term memory).
+  const ids = useRef<{ userId: string; threadId: string } | null>(null);
+  const scrollToEnd = useRef(false);
 
   const abortRef = useRef<AbortController | null>(null);
   const scrollRef = useRef<HTMLElement>(null);
@@ -58,10 +85,38 @@ export default function Chat() {
     return () => observer.disconnect();
   }, [isEmpty]);
 
+  // Restore the current chat from server memory, so a refresh doesn't lose it.
+  useEffect(() => {
+    const userId = storedId(USER_ID_KEY);
+    const threadId = storedId(THREAD_ID_KEY);
+    ids.current = { userId, threadId };
+
+    const controller = new AbortController();
+    const query = new URLSearchParams({ userId, threadId });
+    fetch(`/api/chat?${query}`, { signal: controller.signal })
+      .then((res) => (res.ok ? (res.json() as Promise<{ messages?: HistoryMessage[] }>) : null))
+      .then((data) => {
+        if (!data?.messages?.length) return;
+        scrollToEnd.current = true;
+        setMessages(data.messages.map((m) => ({ ...m, id: newId() })));
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!controller.signal.aborted) setRestoring(false);
+      });
+    return () => controller.abort();
+  }, []);
+
   // After sending, bring the new question to the top of the chat area.
+  // After restoring a saved chat, jump to its end.
   useLayoutEffect(() => {
     const el = scrollRef.current;
     const turn = latestTurnRef.current;
+    if (scrollToEnd.current && el) {
+      scrollToEnd.current = false;
+      el.scrollTop = el.scrollHeight;
+      return;
+    }
     if (!scrollToLatestTurn.current || !el || !turn) return;
     scrollToLatestTurn.current = false;
     el.scrollTo({ top: Math.max(turn.offsetTop - 24, 0), behavior: "smooth" });
@@ -77,6 +132,8 @@ export default function Chat() {
   useEffect(() => () => abortRef.current?.abort(), []);
 
   async function generate(history: ChatMessage[]) {
+    if (!ids.current) return;
+    const { userId, threadId } = ids.current;
     const assistantId = newId();
     const controller = new AbortController();
     abortRef.current = controller;
@@ -91,9 +148,8 @@ export default function Chat() {
       const res = await fetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          messages: history.map(({ role, content }) => ({ role, content })),
-        }),
+        // Only the new message is sent: the server remembers the rest of the thread.
+        body: JSON.stringify({ userId, threadId, message: history.at(-1)?.content ?? "" }),
         signal: controller.signal,
       });
 
@@ -120,6 +176,9 @@ export default function Chat() {
               const seen = new Set(m.sources?.map((s) => s.url));
               return { sources: [...(m.sources ?? []), ...event.sources.filter((s) => !seen.has(s.url))] };
             });
+            break;
+          case "memory":
+            update((m) => ({ memories: [...(m.memories ?? []), event.action === "saved" ? (event.text ?? "") : ""] }));
             break;
           case "error":
             throw new Error(event.message);
@@ -177,6 +236,8 @@ export default function Chat() {
   function handleNewChat() {
     abortRef.current?.abort();
     abortRef.current = null;
+    // A new thread starts with empty short-term memory; long-term memories carry over.
+    if (ids.current) ids.current.threadId = storedId(THREAD_ID_KEY, { fresh: true });
     setMessages([]);
     setInput("");
     setError(null);
@@ -221,7 +282,9 @@ export default function Chat() {
         </button>
       </header>
 
-      {isEmpty ? (
+      {isEmpty && restoring ? (
+        <main className="flex-1" aria-busy="true" />
+      ) : isEmpty ? (
         <main className="relative z-10 flex flex-1 flex-col items-center justify-center px-4 pb-[14vh]">
           <div className="animate-fade-up w-full max-w-2xl">
             <h1 className="bg-gradient-to-r from-sky-300 via-violet-300 to-fuchsia-300 bg-clip-text text-center text-4xl font-semibold tracking-tight text-transparent sm:text-5xl">
