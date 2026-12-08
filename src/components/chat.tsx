@@ -2,6 +2,7 @@
 
 import { AlertCircle, ArrowDown, RotateCcw, SquarePen } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { ChatStreamEvent } from "@/lib/chat-events";
 import ChatInput from "./chat-input";
 import Message, { BotAvatar, type ChatMessage } from "./message";
 
@@ -101,16 +102,42 @@ export default function Chat() {
         throw new Error(data?.error ?? `Request failed (${res.status}). Please try again.`);
       }
 
+      const update = (patch: (m: ChatMessage) => Partial<ChatMessage>) =>
+        setMessages((prev) => prev.map((m) => (m.id === assistantId ? { ...m, ...patch(m) } : m)));
+
+      // The response is newline-delimited JSON: one ChatStreamEvent per line.
+      const handleEvent = (event: ChatStreamEvent) => {
+        switch (event.type) {
+          case "text":
+            received += event.text;
+            update(() => ({ content: received }));
+            break;
+          case "search":
+            update((m) => ({ searches: [...(m.searches ?? []), event.query] }));
+            break;
+          case "sources":
+            update((m) => {
+              const seen = new Set(m.sources?.map((s) => s.url));
+              return { sources: [...(m.sources ?? []), ...event.sources.filter((s) => !seen.has(s.url))] };
+            });
+            break;
+          case "error":
+            throw new Error(event.message);
+        }
+      };
+
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
+      let buffer = "";
       while (true) {
         const { done, value } = await reader.read();
+        buffer += decoder.decode(value, { stream: !done });
+        const lines = buffer.split("\n");
+        buffer = done ? "" : (lines.pop() ?? "");
+        for (const line of lines) {
+          if (line.trim()) handleEvent(JSON.parse(line) as ChatStreamEvent);
+        }
         if (done) break;
-        received += decoder.decode(value, { stream: true });
-        const snapshot = received;
-        setMessages((prev) =>
-          prev.map((m) => (m.id === assistantId ? { ...m, content: snapshot } : m)),
-        );
       }
 
       if (!received.trim()) {
